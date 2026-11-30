@@ -12,6 +12,13 @@ namespace Skeleton\Transaction;
 
 class Runner {
 	/**
+	 * Maximum amount of output kept for the transaction_log row
+	 *
+	 * @access private
+	 */
+	private const MAX_STORED_OUTPUT = 16777215;
+
+	/**
 	 * Constructor
 	 *
 	 * @access public
@@ -26,40 +33,95 @@ class Runner {
 	 * @param Transaction
 	 */
 	public static function run_transaction(Transaction $transaction): void {
-		$log = '[' . date('d/m/Y H:i:s') . '] Transaction ' . $transaction->id . ' started (' . $transaction->classname . ') ' . "\n";
+		$pid = getmypid();
+		$started_at = microtime(true);
 
-		ob_start();
-		echo date('[r] ') . 'Running ' . $transaction->classname . ' - ' . $transaction->id . "\n";
+		$reported = false;
+
+		register_shutdown_function(function () use ($pid, $started_at, &$reported): void {
+			if ($reported === true) {
+				return;
+			}
+
+			$reported = true;
+
+			Logger::flush_stream($pid);
+			Logger::aborted($pid, 'ended without recording a result, ' . Logger::describe_fatal_error() . ', ' . Logger::describe_memory());
+		});
+
+		Logger::began($pid, $transaction);
+
+		// The bookkeeping lines belong to the transaction_log row, the file has DONE and REAP
+		$output = date('[r] ') . 'Running ' . $transaction->classname . ' - ' . $transaction->id . "\n";
+
+		ob_start(function (string $chunk) use (&$output, $pid): string {
+			if (strlen($output) < self::MAX_STORED_OUTPUT) {
+				$output .= $chunk;
+			}
+
+			Logger::stream($pid, $chunk);
+
+			return '';
+		}, 1, PHP_OUTPUT_HANDLER_STDFLAGS);
 
 		$failed = false;
+		$exception = null;
+
 		try {
 			$transaction->run();
 		} catch (\Throwable $e) {
 			$failed = true;
+			$exception = $e;
 		}
 
-		echo date('[r] ') . 'Finished ' . $transaction->classname . ' - ' . $transaction->id . "\n";
-		$content = ob_get_contents();
-		ob_get_clean();
+		ob_end_clean();
+		Logger::flush_stream($pid);
 
-		$log .= '[' . date('d/m/Y H:i:s') . '] Transaction ' . $transaction->id . ' output: ' . "\n";
-		$log .= print_r($content, true) . "\n";
+		$output .= date('[r] ') . 'Finished ' . $transaction->classname . ' - ' . $transaction->id . "\n";
 
-		if ($failed) {
-			$log .= '[' . date('d/m/Y H:i:s') . '] Transaction ' . $transaction->id . ' error: ' . "\n";
-			$log .= print_r($e, true) . "\n";
-		}
-
-		$log .= '[' . date('d/m/Y H:i:s') . '] Finished ' . $transaction->classname . ' ' . $transaction->id . "\n";
-
-		if (\Skeleton\Transaction\Config::$log_file !== null) {
-			file_put_contents(\Skeleton\Transaction\Config::$log_file, $log, FILE_APPEND);
-		}
-
-		if ($failed) {
-			$transaction->mark_failed($content, $e);
+		if ($failed === true) {
+			$summary = 'failed after ' . Logger::elapsed($started_at) . ': ' . get_class($exception) . ': ' . $exception->getMessage() . ', ' . Logger::describe_memory();
 		} else {
-			$transaction->mark_completed($content);
+			$summary = 'completed after ' . Logger::elapsed($started_at) . ', ' . Logger::describe_memory();
 		}
+
+		try {
+			if ($failed === true) {
+				$transaction->mark_failed(substr($output, 0, self::MAX_STORED_OUTPUT), $exception);
+			} else {
+				$transaction->mark_completed(substr($output, 0, self::MAX_STORED_OUTPUT));
+			}
+
+			$reported = true;
+		} catch (\Throwable $e) {
+			$reported = true;
+
+			Logger::aborted($pid, 'could not record its result: ' . get_class($e) . ': ' . $e->getMessage() . ', ' . Logger::describe_memory());
+
+			// The transaction_log row that would have carried the trace could
+			// not be written, so the log file is the only place left for it.
+			self::trace($pid, $exception);
+
+			return;
+		}
+
+		Logger::done($pid, $summary);
+	}
+
+	/**
+	 * Append the trace of the failure of a run to the log
+	 *
+	 * @access private
+	 * @param int $pid
+	 * @param ?\Throwable $exception
+	 * @return void
+	 */
+	private static function trace(int $pid, ?\Throwable $exception): void {
+		if ($exception === null) {
+			return;
+		}
+
+		Logger::stream($pid, $exception->getTraceAsString());
+		Logger::flush_stream($pid);
 	}
 }

@@ -59,7 +59,10 @@ class Daemon {
 		}
 
 		// unlocking all transactions in case the process did not stop properly
+		$locked = Transaction::count_running();
 		Transaction::unlock_all();
+
+		Logger::daemon('started with ' . $this->max_processes . ' process slots, released ' . $locked . ' transaction(s) that were still locked from a previous run');
 
 		// call unlock on the transaction lock_handler (in case it is persistent)
 		\Skeleton\Lock\Handler::get()::release('transaction_runnable');
@@ -71,13 +74,18 @@ class Daemon {
 	 * @access private
 	 */
 	private function teardown(): void {
+		$waited = 0.0;
+
 		/**
 		 * Waiting for all processes to be terminated
 		 */
 		while ($this->transactions_running()) {
 			// Wait 0.5 seconds
 			usleep(500000);
+			$waited += 0.5;
 		}
+
+		Logger::daemon('stopped after waiting ' . number_format($waited, 1, '.', '') . 's for its transactions');
 
 		/**
 		 * Remove the PID file
@@ -136,9 +144,11 @@ class Daemon {
 				$process->load_transaction($transaction);
 			} catch (\Skeleton\Lock\Exception\Failed $e) {
 				// If the process could not obtain an exclusive lock, bail out
+				Logger::warning(Logger::describe_transaction($transaction) . ' could not obtain the run lock: ' . $e->getMessage());
 				continue;
 			} catch (Exception\Locked $e) {
 				// If the transaction has been locked by another thread, bail out
+				Logger::warning(Logger::describe_transaction($transaction) . ' was already locked by someone else');
 				continue;
 			}
 
@@ -154,6 +164,8 @@ class Daemon {
 	 */
 	public function handle_stop(): void {
 		$this->flag_stop = true;
+
+		Logger::daemon('was asked to stop, not starting new transactions');
 	}
 
 	/**
@@ -163,11 +175,13 @@ class Daemon {
 	 */
 	public function refresh_lock(): void {
 		if (!file_exists(Config::$pid_file)) {
+			Logger::daemon('lost its lock: ' . Config::$pid_file . ' does not exist');
 			throw new \Exception('Problem with lock: lock file does not exist');
 		}
 
 		$lock_pid = (int)file_get_contents(Config::$pid_file);
 		if ($lock_pid !== getmypid()) {
+			Logger::daemon('lost its lock: ' . Config::$pid_file . ' holds ' . $lock_pid);
 			throw new \Exception('Problem with lock: PID in lock is not ours');
 		}
 
@@ -201,11 +215,13 @@ class Daemon {
 	 */
 	public static function start(): void {
 		if (self::is_running()) {
+			Logger::warning('daemon not started, ' . Config::$pid_file . ' already holds a lock');
 			throw new \Exception('Transaction daemon is already running');
 		}
 
 		$pid = pcntl_fork();
 		if ($pid === -1) {
+			Logger::warning('daemon not started, forking failed');
 			throw new \Exception('Error while forking');
 		}
 		if ($pid) {
@@ -231,6 +247,8 @@ class Daemon {
 		}
 
 		$pid = (int)file_get_contents(Config::$pid_file);
+		Logger::daemon('stopping daemon ' . $pid);
+
 		$return = posix_kill($pid, SIGTERM);
 		echo 'Stopping daemon' . "\n";
 
@@ -258,6 +276,12 @@ class Daemon {
 	public static function is_running(): bool {
 		if (!file_exists(Config::$pid_file)) {
 			return false;
+		}
+
+		$pid = (int)file_get_contents(Config::$pid_file);
+
+		if ($pid > 0 && posix_kill($pid, 0) === false) {
+			Logger::warning('lock file ' . Config::$pid_file . ' claims pid ' . $pid . ', which is not running');
 		}
 
 		return true;
@@ -368,10 +392,16 @@ class Daemon {
 
 		$pid = pcntl_fork();
 
-		\Skeleton\Database\Database::reset();
+		// -1 is truthy, so this has to come before the if ($pid) branch below:
+		// a failed fork used to be remembered as monitor_pid = -1, and every
+		// later pcntl_waitpid(-1, ...) waits for any child, which can reap a
+		// transaction child and wedge its slot in Process for good.
+		if ($pid === -1) {
+			Logger::daemon('could not fork a monitor process');
+			return;
+		}
 
-		// if pid is -1 we couldn't fork and things will probably not go well
-		// from here, perhaps add some graceful recovery
+		\Skeleton\Database\Database::reset();
 
 		if ($pid) {
 			// parent process, $pid is the forked process
@@ -400,11 +430,13 @@ class Daemon {
 	 */
 	private function remove_lock(): void {
 		if (!file_exists(Config::$pid_file)) {
+			Logger::daemon('could not remove its lock: ' . Config::$pid_file . ' does not exist');
 			throw new \Exception('Problem with lock: lock file does not exist');
 		}
 
 		$lock_pid = (int)file_get_contents(Config::$pid_file);
 		if ($lock_pid !== getmypid()) {
+			Logger::daemon('could not remove its lock: ' . Config::$pid_file . ' holds ' . $lock_pid);
 			throw new \Exception('Problem with lock: PID is not ours, ' . $lock_pid . ' while we are ' . getmypid());
 		}
 

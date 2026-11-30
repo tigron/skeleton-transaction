@@ -224,6 +224,37 @@ abstract class Transaction {
 	}
 
 	/**
+	 * Check whether this transaction is still locked in the database
+	 *
+	 * Reads the row and not this object, as the daemon parent holds a copy
+	 * from before the child ran.
+	 *
+	 * @access public
+	 * @return bool $locked
+	 */
+	public function is_locked(): bool {
+		$db = Database::get();
+		$locked = $db->get_one('SELECT locked FROM transaction WHERE id = ?', [$this->id]);
+
+		if ($locked === null) {
+			return false;
+		}
+
+		return (int)$locked === 1;
+	}
+
+	/**
+	 * Release the lock on the row, without writing the details this object holds
+	 *
+	 * @access public
+	 * @return void
+	 */
+	public function release(): void {
+		$db = Database::get();
+		$db->query('UPDATE transaction SET locked = 0 WHERE id = ?;', [$this->id]);
+	}
+
+	/**
 	 * Mark this transaction as failed
 	 *
 	 * @param string exception that is thrown
@@ -416,6 +447,18 @@ abstract class Transaction {
 		$ids = $db->get_column('SELECT id FROM transaction WHERE locked = 1 AND completed = 0', []);
 
 		return self::get_by_ids($ids);
+	}
+
+	/**
+	 * Count the transactions that are locked
+	 *
+	 * @access public
+	 * @return int $count_running
+	 */
+	public static function count_running(): int {
+		$db = Database::get();
+
+		return (int)$db->get_one('SELECT count(1) FROM transaction WHERE locked = 1;', []);
 	}
 
 	/**

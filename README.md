@@ -74,6 +74,63 @@ Show the log of a transaction
 
     skeleton transaction:log <transaction_id_or_classname>
 
+## Logging every execution
+
+Set a log file and every run of every transaction is written to it while it
+happens:
+
+    \Skeleton\Transaction\Config::$log_file = '/var/www/myproject/tmp/log/transaction.log';
+
+Every line has the same shape, timestamp, event, child pid, detail:
+
+    2026-11-30 15:12:47.104  FORK   pid 8104  Order_Invoice  tx 4211  pool=none weight=10
+    2026-11-30 15:12:47.108  BEGIN  pid 8104  Order_Invoice  tx 4211  pool=none weight=10
+    2026-11-30 15:12:47.112  OUT    pid 8104  invoice 991 generated
+    2026-11-30 15:12:47.412  DONE   pid 8104  completed after 0.304s, peak 20MB of 512M
+    2026-11-30 15:12:47.420  REAP   pid 8104  exited normally after 0.316s
+
+| Event | Written by | Meaning |
+| --- | --- | --- |
+| `FORK` | daemon | a child was spawned for this transaction |
+| `BEGIN` | child | the child reached the runner |
+| `OUT` | child | one line of output of the transaction |
+| `DONE` | child | the run ended and its result was recorded, completed or failed |
+| `ABORT` | child | the child ended without recording a result, with the last fatal error and peak memory |
+| `REAP` | daemon | the child was reaped, with the decoded wait status |
+| `LOCK` | daemon | the child is gone and the transaction is still locked |
+| `DAEMON` | daemon | a lifecycle message about the daemon itself |
+| `WARN` | daemon | something is wrong that belongs to no single child |
+
+The child pid groups one execution: a transaction states its identity once, at
+`FORK` and `BEGIN`, so ten children can write at the same time without their
+lines becoming separable only after the fact.
+
+`REAP` is the line to look for. It is written by the daemon rather than the
+child, so it is the only one that survives a `SIGKILL`, and it names the signal
+or the exit status. That is what separates the OOM killer, systemd clearing the
+cgroup, a crash in an extension and a plain PHP fatal error. A child that dies
+before recording its result leaves its transaction locked until the next daemon
+start, when `Transaction::unlock_all()` releases it.
+
+What a run echoes goes to the log file as `OUT` and to `transaction_log.output`,
+and a failure is summarised on the `DONE` line with its full trace kept in
+`transaction_log.exception`. The trace is only written to the log file when that
+row itself could not be saved, which is the one case where there is nowhere else
+left for it.
+
+Reading the log is four greps:
+
+    # how did the children die
+    grep ' REAP ' transaction.log | grep -v 'exited normally'
+
+    # one execution, start to finish
+    grep -F ' pid 8104 ' transaction.log
+
+    # children the daemon made but never reaped: the daemon died mid-flight
+    grep -F ' FORK ' transaction.log | awk '{print $5}' | sort > forked
+    grep -F ' REAP ' transaction.log | awk '{print $5}' | sort > reaped
+    comm -23 forked reaped
+
 ## Transaction concurrency
 
 By default, a transaction will be running with `pool` set to null. All
